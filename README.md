@@ -1,6 +1,6 @@
-# EveryDollar (reCAPTCHA v2) — The Anti-Bot Stack That Doesn't Fingerprint You
+# EveryDollar (reCAPTCHA v2) — The Anti-Bot Stack That Doesn't Fingerprint You (Much)
 
-EveryDollar's login is Auth0 Universal Login with reCAPTCHA v2 bolted on, and there is **no dedicated device-fingerprint vendor anywhere in the stack** — the canvas/webgl/`getContext` markers that look like a fraud SDK are actually **rrweb session replay** and Mixpanel's `$device_id`. The sharpest takeaway: reCAPTCHA v2's 829 KB engine collects *less* than every device-intel SDK in this corpus (no `webdriver`, no WebGL, no audio, no fonts, no WebRTC) and defends with **interaction scoring + an image challenge** instead — the token is a server-issued receipt, not a client computation. We dissected the engine and rendered the widget live; our automated clicks were **rejected, no token obtained**.
+EveryDollar's login is Auth0 Universal Login with reCAPTCHA v2 bolted on, and there is **no dedicated device-fingerprint vendor anywhere in the stack** — the canvas/webgl/`getContext` markers that look like a fraud SDK are actually **rrweb session replay** and Mixpanel's `$device_id`. The sharpest takeaway: reCAPTCHA v2's 829 KB engine is a *behavioral* gate, not a device-intel SDK — but our second, deeper pass through the raw bundles corrected the "minimal surface" story: the engine **does** probe `navigator.userAgentData.getHighEntropyValues`, **does** enumerate media devices for a camera-presence check, **does** string-match `HeadlessChrome` in the UA, and **does** run a client-side `crypto.subtle.digest("SHA-512", …)` step. It still doesn't mint the token — that's server-issued — but the collection surface is wider than the first read suggested. We dissected the engine and rendered the widget live; our automated clicks were **rejected, no token obtained**.
 
 ---
 
@@ -27,9 +27,10 @@ The stack is a clean, boring, server-decided chain:
 |---|---|---|
 | **Auth** | **Auth0 Universal Login** | `app.everydollar.com/oauth2/authorization/auth0` → `id.ramseysolutions.com/authorize` (client `kidx6B6kIervhsCKFlP0foAb4mIQ28Es`, scope email/offline_access/openid/profile) → `u/login/identifier` |
 | **Anti-bot at login** | **reCAPTCHA v2** (Auth0-embedded) | `recaptcha.net/anchored?k=6LdxSscbAAAAAFBBnuQrtgdKy7vw8FTT8YJZQzZh` on `id.ramseysolutions.com`; `recaptcha.net/api.js?render=explicit` |
-| **Monitoring** | Datadog + Sentry | `DD` (ddforward/application.id/browser-intake), Sentry DSN |
+| **Monitoring** | Datadog + Sentry + **Bugsnag** | `DD` (ddforward/application.id/browser-intake); full Sentry browser SDK in `esm-CbCTeibG.js`; **Bugsnag** SDK in `EDSIcon-Yl690hIk.js` (`notify.bugsnag.com`, `notify.bugsnag.smartbear.com`) |
 | **Analytics** | Segment + Optimizely + Mixpanel + Meta/Pinterest/LinkedIn/Nextdoor pixels | `cdn.segment.com`, `cdn.optimizely.com`, `gtm.ramseysolutions.com` |
-| **Session replay** | **rrweb** | canvas/webgl/getContext + `rr_dataURL` hooks in the app bundle |
+| **Session replay** | **rrweb** | canvas/webgl/getContext + `rr_dataURL` hooks in `initTheme-7ig_FEmI.js`; also UACH, `FontFace` patch, pointer pressure/tilt capture |
+| **Payments** | **Stripe** | `strp_sb_…` publishable key in `EDSIcon-Yl690hIk.js` |
 | **App API** | Auth0 JWT + CSRF | `X-CSRF-TOKEN`, 401 → `/app/oauth2/authorization/auth0` |
 | **Edge** | CloudFront + Apache | `via: CloudFront`, `server: Apache` |
 
@@ -42,7 +43,7 @@ reCAPTCHA widget → api2/anchor (checkbox iframe) → api2/bframe (challenge if
    verify token server-side (auditing/g-recaptcha-response → /siteverify)
 ```
 
-**What the server API exposes vs. withholds.** `api2/reload` hands back the challenge JSON (image + instructions); `api2/userverify` hands back the token *only after* the server accepts the interaction. What it withholds is the entire scoring model — there is no client-visible reason for a failed click, and no client code whose decryption yields a token. The token is **granted**, not computed.
+**What the server API exposes vs. withholds.** `api2/reload` hands back the challenge JSON (image + instructions); `api2/userverify` hands back the token *only after* the server accepts the interaction. What it withholds is the entire scoring model — there is no client-visible reason for a failed click, and no client code whose decryption yields a token. The token is **granted**, not computed. The client *does* run a `crypto.subtle.digest("SHA-512", …)` step (challenge/response binding), but that hash is an input to the server's decision, not the token itself.
 
 ---
 
@@ -51,7 +52,7 @@ reCAPTCHA widget → api2/anchor (checkbox iframe) → api2/bframe (challenge if
 The chokepoint was the engine itself, not a cipher boundary — because there isn't one.
 
 - **Engine capture:** saved the full 829 KB `recaptcha__en.js` (version `bSuJ2xBC8cHT21`) from gstatic and mapped the live widget flows (`anchor`/`bframe`/`reload`/`userverify`) on the site's sitekey, read-only.
-- **Signal surface counted** statically from the engine (table below).
+- **Signal surface counted** statically from the engine (table below), then re-verified line-by-line in the second pass — which is where the UACH, `enumerateDevices`, `HeadlessChrome`, and SHA-512 findings surfaced.
 - **Explicit iframe-detection check found** — one of the few *structural* checks in the whole engine:
 
 ```js
@@ -60,13 +61,17 @@ A().parent != A() ? true : A().frameElement != null
 
 This flags a widget page that is **not top-level** (framed/embedded) or that has a `frameElement` — the widget must live in a clean top-level page. It kills the trivial "embed the widget in a page you control" trick.
 
+- **Prototype-integrity anti-hook** in the engine: `Object.getPrototypeOf` / `getOwnPropertyDescriptor` / `isPrototypeOf` are bound via `Wv.call(n9, Object)` and checked (`if(!x.isPrototypeOf(z)&&a===Obj…`) — reCAPTCHA defends its own `Object` primitives against monkey-patching.
+- **`Proxy`-based listener wrapper** (`if(n.proxy){P=n;break a}if((n.proxy=…`) — hook-resilience for its own event listeners, not a fingerprint.
+- **Telemetry channel:** `navigator.sendBeacon(V.V.toString(), C)` with an `Image`-pixel fallback (`(!a&&Du.Image&&((new Image).src=V.V,a=!0)`) — beacon + pixel, no XHR.
+
 **What broke:** our automated clicks. **What stayed opaque:** a solved token — and that's by design. There is no client payload to read or tamper; the proof is server-issued.
 
 ---
 
 ## Signals, Tells & Live Behavior
 
-Exact engine collection counts from `recaptcha__en.js`:
+Exact engine collection counts from `recaptcha__en.js`, with the second-pass corrections folded in:
 
 | Signal | Count | Purpose |
 |---|---|---|
@@ -74,11 +79,15 @@ Exact engine collection counts from `recaptcha__en.js`:
 | `canvas` | 21 | challenge canvas render; minimal fingerprint use |
 | `screen` | 19 | viewport/dimensions |
 | `performance` | 14 | timing (keystroke/click latencies) |
-| `visibility` | 16 | page visibility state |
+| `visibility` | 16 | page visibility state; `visibilitychange` with `{once:true}` + `document.hidden` gates a challenge-timing await |
 | `frame` / `parent` / `top` | 14 / 21 / 60 | frame-integrity check |
 | `platform`, `deviceMemory`, `localStorage` | a few | environment basics |
+| **`userAgentData.getHighEntropyValues`** | **1** | **UACH probe** — brands/platform/model hints; rejects with `Error("UACH unavailable…")` if absent |
+| **`mediaDevices.enumerateDevices`** | **1** | **camera-presence check** — `g.some(AS => AS.kind === "vid…")` |
+| **`crypto.subtle.digest("SHA-512", …)`** | **1** | client-side hash of a challenge buffer (binding, not token minting) |
+| **`HeadlessChrome` UA string-match** | **1** | `W(["Chrome","CriOS","HeadlessChrome"])` — UA-level headless tell |
 
-**Notably absent: no `webdriver` check, no WebGL, no audio, no fonts, no WebRTC.** This is the deliberate contrast with every device-intel SDK in the corpus — reCAPTCHA v2 does not fingerprint the device; it scores the interaction. The `navigator`/`screen` reads feed challenge presentation and basic sanity checks, not a persistent device identity.
+**Corrected from the first read:** the engine is **not** "no WebGL/audio/fonts/WebRTC" in the flat sense. It has **no `navigator.webdriver` check** and **no WebGL/audio/fonts** — but it *does* touch `mediaDevices.enumerateDevices` (no ICE/STUN, so "no WebRTC" holds at the peer-connection level), *does* read UACH, and *does* string-match `HeadlessChrome`. The moat is still interaction scoring, but the surface is wider than "minimal."
 
 **The get-through attempt (honest result):**
 
@@ -94,7 +103,7 @@ Exact engine collection counts from `recaptcha__en.js`:
 
 | Vendor | Client fingerprint | Client can mint proof? |
 |---|---|---|
-| reCAPTCHA v2 | **minimal** (no webdriver/webgl/audio) | **No** — token from server challenge/interaction scoring |
+| reCAPTCHA v2 | **moderate** (UACH + enumerateDevices + HeadlessChrome UA; no webdriver/webgl/audio) | **No** — token from server challenge/interaction scoring |
 | Kasada | VM + PoW + fingerprint | `cd` presence-checked (we bypassed it) |
 | Forter | CFG-flattened sensor, encrypted blob | No (token encrypted) |
 | Stytch/Castle/etc. | full fingerprint | Yes (all cracked) |
@@ -103,12 +112,15 @@ Exact engine collection counts from `recaptcha__en.js`:
 
 ## Quirks & Novelties
 
-- **The token is a receipt, not a computation.** Nothing in the client can forge `g-recaptcha-response`; it is issued by `api2/userverify` *after* server acceptance. Cleanest "server is the authority" model in the corpus.
-- **Behavioral scoring over device fingerprinting.** The absence of `webdriver`/WebGL/audio/fonts collection means the moat is interaction, not a signal table — a fundamentally different posture than the device-intel SDKs.
+- **The token is a receipt, not a computation.** Nothing in the client can forge `g-recaptcha-response`; it is issued by `api2/userverify` *after* server acceptance. Cleanest "server is the authority" model in the corpus — even with the SHA-512 binding step, the hash is an input, not the proof.
+- **Behavioral scoring over device fingerprinting.** The absence of `navigator.webdriver`/WebGL/audio means the moat is interaction, not a signal table — a fundamentally different posture than the device-intel SDKs. The UACH + `enumerateDevices` + `HeadlessChrome` probes are the *only* device-ish tells, and they're cheap sanity checks, not a persistent identity.
 - **Explicit frame-integrity check** (`parent != A() ? true : frameElement != null`) blocks the trivial embedding trick.
+- **Prototype-integrity anti-hook** on `Object` primitives — the engine defends itself against monkey-patching, which is rare in this corpus.
 - **Single 829 KB self-contained engine file** — no per-tenant bundle fetch, easy to version-pin (`bSuJ2xBC8cHT21`) and diff across releases.
-- **Minimal surface = minimal leakage:** far fewer collectible fields means less for a builder to accidentally over-collect when copying the pattern.
-- **The "fingerprint" markers in the app bundles are a red herring.** `fingerprint` → Auth0/Sentry error context + rrweb element fingerprints; `device_id` → Mixpanel's `$device_id`; `evs.apex.everydollar.com` → Segment analytics CDN, not a risk service. rrweb touches the same canvas/webgl signals a DFP would, purely for session replay.
+- **The "fingerprint" markers in the app bundles are a red herring — but a richer one than we first said.** `fingerprint` → Auth0/Sentry error context + rrweb element fingerprints; `device_id` → Mixpanel's `$device_id`; `evs.apex.everydollar.com` → Segment analytics CDN, not a risk service. rrweb touches the same canvas/webgl signals a DFP would, **plus** `navigator.userAgentData.getHighEntropyValues`, a `FontFace` monkey-patch (font-load capture), and pointer `pressure`/`tiltX`/`twist` capture — biometric-grade replay data, purely for session replay.
+- **Three error-monitoring vendors, not two.** Datadog + Sentry + **Bugsnag** (`EDSIcon-Yl690hIk.js`). The Bugsnag SDK also spawns a `new Worker(URL.createObjectURL(new Blob([…])))` with a CSP `TrustedScriptURL` fallback, and carries a `crypto.subtle.digest` helper for session/event hashing — real cross-realm machinery, but error-monitoring, not fraud.
+- **Sentry's SDK is doing anti-tamper, not just DSN reporting.** `esm-CbCTeibG.js` filters `chrome-extension://`/`moz-extension://` frames, serializes `isTrusted` on events, uses `sendBeacon` transport, probes a hidden iframe's `contentWindow.URL`, and detects Angular Zone.js `MutationObserver` monkey-patching (`t.Zone && … Ce(new t.MutationObserver(v),'originalInstance')`). Real extension/Zone-hook detection — just Sentry's, not a fraud SDK's.
+- **Red herrings we cleared in the second pass:** Bugsnag's `RTCPeerConnection`/`RTCDataChannel`/`FontFaceSet`/`PaymentRequest` global-existence list (error context, not a WebRTC probe); React's `navigator.connection.downlink` scheduler heuristic; rrweb's `contentWindow` cross-realm `Array.from` grab and `[native code]` check (its own wrapping, not a bot probe); `localhost:8080` dev config; `segmentBffProxyEnabled` feature flags; Sentry's `Proxy`-based `/api/v2/${t}` tunnel builder.
 
 ---
 
@@ -118,11 +130,12 @@ Exact engine collection counts from `recaptcha__en.js`:
 - **Grant-the-token model:** make the proof a server-issued receipt that only exists after server acceptance, verified at a `/siteverify`-style endpoint. This is the right shape.
 - **Score interaction, don't just enumerate device fields.** Where abuse is behavioral, behavioral signal is more durable than a fingerprint that can be replayed.
 - **Frame-integrity check** on any embedded proof widget — cheap and blocks the obvious embedding trick.
-- **Keep the collection surface minimal.** Collect only what the decision actually consumes.
+- **Prototype-integrity anti-hook** on the primitives your proof depends on — cheap, and it raises the bar on monkey-patching.
+- **Keep the collection surface minimal.** Collect only what the decision actually consumes — UACH + `enumerateDevices` + a UA string-match is a defensible floor.
 
 **Avoid:**
 - **Treating a bearer token as a request binding** — if you copy this pattern, bind the token to the request (nonce + signed body) so it can't be lifted and replayed within its validity window.
-- **Over-collecting device signals "because the SDK did"** — reCAPTCHA v2 deliberately doesn't, and that's a feature, not a gap.
+- **Over-collecting device signals "because the SDK did"** — reCAPTCHA v2 deliberately skips WebGL/audio/fonts, and that's a feature, not a gap.
 - **Depending on an opaque third-party score with no server-side recomputation** — if you need a hard boundary, pair behavioral scoring with a verifiable proof (a PoW) rather than scoring alone.
 - **Behavioral scoring is opaque and fragile** — accessibility tools and unusual-but-human input both risk rejection with no client-visible reason.
 
@@ -164,4 +177,4 @@ node scripts/rc-solve-attempt.mjs  # the (rejected) automated click attempt
 - The rrweb/Segment/Mixpanel streams are analytics/replay, not the gate — identified and excluded from the "fingerprint" reading. That's a separate privacy discussion, not a "defeat the device proof" one.
 - Grade **N/A**: this is a dissection of a proof model, not a cryptographic reconstruction; the decision tested (automated click) stands at **rejected**.
 
-> *"EveryDollar's security is Auth0 Universal Login + reCAPTCHA v2 — no dedicated device-fingerprint vendor. The canvas/webgl/device markers in the bundles are rrweb session replay and Mixpanel device_id, not fraud SDKs. The anti-bot gate is a server-verified reCAPTCHA at login; the app is Auth0-token-gated. Clean stack, server-decided, nothing client-mintable."*
+> *"EveryDollar's security is Auth0 Universal Login + reCAPTCHA v2 — no dedicated device-fingerprint vendor. The canvas/webgl/device markers in the bundles are rrweb session replay and Mixpanel device_id, not fraud SDKs. The engine does probe UACH, enumerate media devices, and string-match HeadlessChrome — but it still doesn't mint the token; that's server-issued. The anti-bot gate is a server-verified reCAPTCHA at login; the app is Auth0-token-gated. Clean stack, server-decided, nothing client-mintable."*
