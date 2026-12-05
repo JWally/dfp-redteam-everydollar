@@ -235,3 +235,4 @@ node scripts/rc-solve-attempt.mjs  # the (rejected) automated click attempt
 - Grade **N/A**: this is a dissection of a proof model, not a cryptographic reconstruction; the decision tested (automated click) stands at **rejected**.
 
 > *"EveryDollar's security is Auth0 Universal Login + reCAPTCHA v2 — no dedicated device-fingerprint vendor. The canvas/webgl/device markers in the bundles are rrweb session replay and Mixpanel device_id, not fraud SDKs. The engine does probe UACH, enumerate media devices, and string-match HeadlessChrome — but it still doesn't mint the token; that's server-issued. The anti-bot gate is a server-verified reCAPTCHA at login; the app is Auth0-token-gated. Clean stack, server-decided, nothing client-mintable."*
+- **Deep static RE companion (2026-12-05):** [`DEEP_STATIC_RE_2026_12_05.md`](DEEP_STATIC_RE_2026_12_05.md)

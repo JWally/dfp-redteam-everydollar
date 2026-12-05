@@ -115,3 +115,7 @@ scoring as the moat instead of a VM.
 > automated clicks were rejected — no token obtained. The moat is behavioral,
 > not cryptographic, which is why there's no client payload to read: the proof
 > is server-issued."*
+
+---
+
+> **2026-12-05 Deep Static RE Addendum:** Follow-up full-bundle static unpacking and re-validation findings are documented in [DEEP_STATIC_RE_2026_12_05.md](DEEP_STATIC_RE_2026_12_05.md) and integrated into [README.md](README.md).
